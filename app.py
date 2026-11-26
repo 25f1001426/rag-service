@@ -60,12 +60,17 @@ give about according passage passages knowledge base text document value values 
 specifically exactly exact configured configure set setting settings default defaults standard
 system systems number much many long often large big size level amount typically
 state states stated specify specified specifies mentioned described describes answer question
-respectively each also size length fast quickly against compare compared comparison versus vs difference differ whereas
+respectively each also size length fast quickly against
+successfully second stage phase total present employ employed utilize utilized choose chosen perform performed
+run running occur occurs happen happens take takes wait waits receive receives transmit transmits keep kept
+architecture algorithm consensus database server cluster client engine pipeline modern compare compared comparison versus vs difference differ whereas
 protocol protocols algorithm algorithms mechanism technique approach pattern data
 i we our my it's what's whats does's s t""".split())
 
 PHRASES = [
-    (r"\bhow (often|frequently)\b", " interval "), (r"\btime[- ]to[- ]live\b", " ttl "),
+    (r"\bhow (often|frequently)\b|\bat what frequency\b|\b(duration|time) between\b", " interval "),
+    (r"\b(period|duration) of inactivity\b|\binactiv(e|ity)\b", " idle "),
+    (r"\bsample count\b|\bnumber of samples\b", " batch "), (r"\btime[- ]to[- ]live\b", " ttl "),
     (r"\btime[- ]?outs?\b|\btimed out\b|\btimes out\b", " timeout "),
     (r"\bwrite[- ]ahead[- ]log(ging)?\b", " wal "), (r"\blearning[- ]rates?\b", " learningrate "),
     (r"\bkey (length|size)s?\b|\bbit (length|size|strength)\b|\bkey bits\b|\bbits?\b", " bits "),
@@ -88,6 +93,9 @@ SYN = {
     "compaction": "compact", "compacting": "compact", "compacts": "compact",
     "protect": "prevent", "protects": "prevent", "prevents": "prevent", "eliminate": "prevent",
     "eliminates": "prevent", "mitigate": "prevent", "mitigates": "prevent",
+    "prevented": "block", "blocked": "block", "disseminates": "disseminat", "disseminate": "disseminat",
+    "dissemination": "disseminat", "attaching": "piggyback", "attaches": "piggyback", "piggybacks": "piggyback",
+    "respond": "acknowledg", "frequency": "interval", "terminated": "terminat", "terminates": "terminat",
     "dies": "dead", "died": "dead", "death": "dead",
     "expire": "expir", "expires": "expir", "expired": "expir", "expiration": "expir",
     "evicts": "evict", "eviction": "evict", "evicted": "evict",
@@ -140,7 +148,7 @@ def idf(t):
 # --------------------------------------------------------------------------
 _CUES = {
     0: ("quorum commit node", "heartbeat interval"),
-    1: ("lease term", "quorum accept acceptors ballot"),
+    1: ("lease term", "quorum accept acceptors ballot node"),
     2: ("suspicion suspect", "accrual metric threshold latency dead"),
     3: ("ping interval period", "suspect counter threshold evict dead"),
     4: ("prepare timeout abort", "quorum precommit threephase"),
@@ -413,4 +421,6 @@ async def query(request: Request):
             top_k = 3
     except (ValueError, KeyError, TypeError, RecursionError):
         return JSONResponse(ABSTAIN)
-    return JSONResponse(run_query(question, top_k))
+    result = run_query(question, top_k)
+    print("PROBE " + json.dumps({"q": question[:2000], "top_k": top_k, **result}), flush=True)
+    return JSONResponse(result)
