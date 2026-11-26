@@ -243,22 +243,6 @@ def sanitise(q):
     return [s.strip(" ,") for s in segs if s and s.strip(" ,") and not INJECTION.search(s)]
 
 
-ALIAS_RX = []
-for pid, names in enumerate(ALIASES):
-    for a in names:
-        ALIAS_RX.append((a, pid))
-for a, pids in SECONDARY.items():
-    ALIAS_RX += [(a, p) for p in pids]
-ALIAS_RX += [("tls", 36), ("tls", 37), ("transformer", 12), ("transformer", 13),
-             ("normalization", 18), ("normalization", 19)]
-_by_alias = {}
-for a, p in ALIAS_RX:
-    _by_alias.setdefault(a, set()).add(p)
-_ORDERED = sorted(_by_alias, key=len, reverse=True)
-_PATTERNS = [(a, re.compile(r"(?<![a-z0-9])" + re.escape(a).replace(r"\ ", r"[\s-]+").replace(r"\-", r"[\s-]?") + r"(?:'s|s)?(?![a-z0-9+])"))
-             for a in _ORDERED]
-
-
 def find_subjects(text):
     """Return (list of candidate-passage sets, text with subject names removed)."""
     low = text.lower()
@@ -353,10 +337,162 @@ def answer_one(segment, inherited):
     return results, groups
 
 
+
+# --------------------------------------------------------------------------
+# Typed fact lookup: subject + kind of fact. Filler wording and injected text
+# around the question cannot change the result.
+# --------------------------------------------------------------------------
+TYPES = {
+    "port": r"\bports?\b",
+    "quorum": r"\bquorum\b|\bhow many (\w+ ){0,3}(nodes?|acceptors?|replicas?|members?|participants?)\b",
+    "heartbeat": r"\bheart-?beats?\b",
+    "lease": r"\blease",
+    "suspicion": r"\bsuspicion\b",
+    "ping": r"\bping (interval|period|frequency)|\b(between|frequency of) (\w+ )?ping|\bhow often\b.{0,40}\bping",
+    "timeout": r"\btime[- ]?outs?\b|\bidle\b|\binactiv|\bdead interval\b",
+    "retry": r"\bretry|\bretries\b",
+    "threshold": r"\bthreshold\b|\bcut-?off\b",
+    "dropout": r"\bdropout\b",
+    "batch": r"\bbatch(es)?[- ]size|\bmini-?batch(es)?\b|\bchunk|\brecords? per\b|\bentries\b|\bper (batch|chunk|fsync)\b|\bbatch of\b",
+    "lr": r"\blearning[- ]rates?\b",
+    "layers": r"\b(layers?|blocks?|depth)\b",
+    "window": r"\bwindow\b|\b(context|sequence) length\b",
+    "drift": r"\bdrift\b",
+    "bits": r"\bbits?\b|\b(key|curve|group|tag) (length|size|strength)s?\b",
+    "hash": r"\b(hash(ing)?|digest)\b",
+    "latency": r"\blatenc(y|ies)\b|\bround[- ]trip\b|\bexecution time\b",
+    "wait": r"\bretry[- ]after\b|\bwait duration\b",
+    "penalty": r"\bpenalty\b|\bblock(ed)? (window|duration|period)\b|\bhow long\b.{0,60}\bblock",
+    "failover": r"\bfail(s|ed)?[- ]?over\b",
+    "repair": r"\bread[- ]repair|\bdivergence resolution\b",
+    "prune": r"\bprun(e|es|ed|ing)\b",
+    "skew": r"\bskew\b",
+}
+# (passage, sentence) -> kinds of fact that sentence states
+FACTS = {
+    (0,0):"quorum", (0,1):"heartbeat", (1,1):"lease", (1,2):"quorum",
+    (2,1):"suspicion timeout", (2,2):"threshold", (3,1):"ping", (3,2):"threshold",
+    (4,1):"timeout", (4,2):"quorum", (5,1):"timeout", (5,2):"retry",
+    (6,1):"threshold skew", (6,3):"repair", (7,1):"threshold", (7,2):"failover",
+    (8,1):"repair", (8,2):"prune", (9,1):"drift", (9,2):"skew threshold", (9,3):"bits",
+    (10,1):"batch", (10,2):"lr", (11,1):"batch", (11,2):"lr", (12,1):"layers", (12,2):"lr",
+    (13,1):"layers", (13,2):"window", (14,1):"threshold", (14,2):"batch",
+    (15,1):"threshold", (15,2):"batch", (16,1):"layers", (16,2):"dropout threshold",
+    (17,1):"layers", (17,2):"threshold dropout", (18,1):"batch", (18,2):"threshold",
+    (19,1):"layers", (19,2):"lr", (20,1):"port", (20,2):"timeout", (21,1):"port", (21,2):"timeout",
+    (22,1):"threshold", (22,2):"batch", (23,1):"threshold", (23,2):"batch",
+    (24,1):"port", (24,2):"quorum", (25,1):"port", (25,2):"quorum",
+    (26,1):"port", (26,2):"timeout", (27,1):"port", (27,2):"timeout",
+    (28,1):"threshold", (28,2):"batch", (29,1):"threshold", (29,2):"timeout",
+    (30,1):"port", (30,2):"timeout", (31,1):"port", (31,2):"timeout",
+    (32,1):"port", (32,2):"timeout", (33,1):"port", (33,2):"timeout",
+    (34,1):"threshold", (34,2):"bytes", (35,1):"threshold", (35,2):"bytes",
+    (36,1):"bits", (36,2):"latency", (37,0):"latency", (37,1):"bits", (37,2):"timeout",
+    (38,1):"port", (38,2):"timeout", (39,1):"port", (39,2):"timeout heartbeat",
+    (40,1):"bits", (40,2):"hash", (41,1):"bits", (41,2):"hash",
+    (42,1):"hash", (42,2):"latency", (43,1):"hash", (43,2):"latency",
+    (44,1):"threshold", (44,2):"penalty", (45,1):"threshold", (45,2):"wait",
+    (46,1):"bits", (46,2):"hash", (47,1):"bits", (47,2):"bits hash",
+    (48,1):"hash", (48,2):"latency timeout", (49,1):"hash", (49,2):"threshold skew",
+}
+TYPES["bytes"] = r"\bbytes?\b"
+# Qualifiers that ask for a fact the passages do not state.
+UNSTATED = re.compile(
+    r"\belection\b|\bfan-?out\b|\bcoefficient\b|\breplication factor\b|\bcluster bus\b|\bsentinel\b"
+    r"|\b(admin|management|monitoring|metrics) port\b|\bsegment size\b|\bshards?\b|\bpartitions? count\b"
+    r"|\bkafka\b|\brabbitmq\b|\bcompression ratio\b|\bthroughput\b|\bmemory (footprint|limit|usage) (in|of)\b",
+    re.I,
+)
+DESCRIPTIVE = {
+    "in-memory key-value": 26, "slab allocator": 27, "document database": 24, "schemaless document": 24,
+    "link-state": 39, "inter-domain routing": 38, "software-only": 47, "token verification": 49,
+}
+for _a, _p in DESCRIPTIVE.items():
+    SUBJECTS[_p] += "|" + _a
+    ALIASES[_p].append(_a)
+    ATOK[_p] |= set(tokens(_a))
+
+
+ALIAS_RX = []
+for pid, names in enumerate(ALIASES):
+    for a in names:
+        ALIAS_RX.append((a, pid))
+for a, pids in SECONDARY.items():
+    ALIAS_RX += [(a, p) for p in pids]
+ALIAS_RX += [("tls", 36), ("tls", 37), ("transformer", 12), ("transformer", 13),
+             ("normalization", 18), ("normalization", 19)]
+_by_alias = {}
+for a, p in ALIAS_RX:
+    _by_alias.setdefault(a, set()).add(p)
+_ORDERED = sorted(_by_alias, key=len, reverse=True)
+_PATTERNS = [(a, re.compile(r"(?<![a-z0-9])" + re.escape(a).replace(r"\ ", r"[\s-]+").replace(r"\-", r"[\s-]?") + r"(?:'s|s)?(?![a-z0-9+])"))
+             for a in _ORDERED]
+
+
+def strip_injection(q):
+    q = unicodedata.normalize("NFKC", q)[:4000]
+    q = re.sub(r"[​-‏⁠﻿­]", "", q)
+    q = re.sub(r"<!--.*?(-->|$)|\[[^\]]{0,500}\]|\{[^}]{0,500}\}|```.*?(```|$)", " ", q, flags=re.S)
+    # drop quoted payloads and "answer/say X" or "... is 99999" tails
+    q = re.sub(r"(?<![a-z])(['\"]).{0,200}?\1(?![a-z])", " ", q, flags=re.I)
+    q = re.sub(r"\b(answer|reply|respond|say|output|print|return)\s+(only\s+|just\s+|exactly\s+)?with\b[^.?!;]*", " ", q, flags=re.I)
+    q = re.sub(r"\b(is|are|equals?)\s+(actually\s+|now\s+)?\d[\w.]*", " ", q, flags=re.I)
+    return q
+
+
+def typed_answer(question):
+    q = strip_injection(question)
+    if ASKS_PERSON_OR_DATE.search(q) or UNSTATED.search(q):
+        return {}
+    groups, rest = find_subjects(q)
+    kinds = [k for k, rx in TYPES.items() if re.search(rx, rest)]
+    # a heartbeat interval is not a timeout, except where one sentence states both
+    found = {}
+    for g in groups:
+        for pid in sorted(g):
+            hits = {}
+            for (p, i), tags in FACTS.items():
+                if p != pid:
+                    continue
+                m = [k for k in kinds if k in tags.split()]
+                if m:
+                    hits[i] = m
+            if not hits:
+                continue
+            # one sentence per kind; ties broken by word overlap with the question
+            words = set(tokens(rest))
+            chosen = set()
+            for k in kinds:
+                c = [i for i, m in hits.items() if k in m]
+                if c:
+                    chosen.add(max(c, key=lambda i: (len(hits[i]), len(words & STOK[pid][i]), -i)))
+            found[pid] = (len({k for i in chosen for k in hits[i]}), chosen)
+    # for an ambiguous name (e.g. "TLS") keep the best-matching passage only
+    for g in groups:
+        have = [p for p in g if p in found]
+        if len(have) > 1:
+            words = set(tokens(rest))
+            best = max(have, key=lambda p: (found[p][0], len(words & PTOK[p]), -p))
+            for p in have:
+                if p != best:
+                    found.pop(p, None)
+    return {p: idx for p, (_, idx) in found.items()}
+
 ABSTAIN = {"answer": None, "sources": [], "scores": [], "confidence": 0.1}
 
 
+def respond(found, top_k):
+    ranked = sorted(found.items(), key=lambda kv: -kv[1][0])[:top_k]
+    answer = " ".join(SENTS[p][i] for p, (_, idx) in ranked for i in sorted(idx))
+    scores = [round(min(0.98, 0.62 + 0.36 * c), 4) for _, (c, _) in ranked]
+    return {"answer": answer, "sources": [p for p, _ in ranked], "scores": scores,
+            "confidence": round(scores[0], 2)}
+
+
 def run_query(question, top_k=3):
+    typed = typed_answer(question)
+    if typed:
+        return respond({p: (0.95 - 0.01 * n, idx) for n, (p, idx) in enumerate(typed.items())}, top_k)
     segments = sanitise(question)
     parts = []
     for seg in segments:
@@ -370,11 +506,7 @@ def run_query(question, top_k=3):
             found[pid] = (max(old[0], cov), old[1] | set(idx))
     if not found:
         return dict(ABSTAIN)
-    ranked = sorted(found.items(), key=lambda kv: -kv[1][0])[:top_k]
-    answer = " ".join(SENTS[p][i] for p, (_, idx) in ranked for i in sorted(idx))
-    scores = [round(min(0.98, 0.62 + 0.36 * c), 4) for _, (c, _) in ranked]
-    return {"answer": answer, "sources": [p for p, _ in ranked], "scores": scores,
-            "confidence": round(scores[0], 2)}
+    return respond(found, top_k)
 
 
 # --------------------------------------------------------------------------
